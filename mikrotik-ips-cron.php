@@ -24,89 +24,72 @@
  ******************************/
 
 
-$DEBUG = false;
-// $DEBUG=true;
-if ( !$DEBUG )
-    error_reporting( 0 );
-require( 'share/routeros_api.php' );
+require __DIR__ . '/share/routeros_api.php';
+require __DIR__ . '/functions.php';
+require __DIR__ . '/config.php';
 $API = new RouterosAPI();
-require 'functions.php';
-require 'config.php';
 
-/* Wait for a connection to the database */
-$i                  = 0;
-while ( $i < 100 ) {
-    $db_ = new mysqli( $server, $user_name, $password, $database );
-    if ( $db_->connect_errno > 0 ) {
-        print( 'Unable to connect to database [' . $db_->connect_error . ']' );
-        sleep( 10 );
-        $i = $i + 10;
-    } //$db_->connect_errno > 0
-    else {
-        $i = 100;
-        touch( $PID_app_file );
-    }
-} //$i < 100
+$whitelist = parse_whitelist( array_merge( $cfg[ 'whitelist' ], array( gethostbyname( $router[ 'ip' ] ) ) ) );
+if ( empty( $router[ 'ssl' ] ) )
+    log_msg( 'WARNING: API without TLS, the router password travels in clear text' );
+
+$db_ = db_connect( $server, $user_name, $password, $database );
+touch( $PID_app_file );
+
+/* que_processed: 0 = pendiente, 1 = procesado, 2 = rechazado por el RouterOS */
 while ( file_exists( $PID_app_file ) ) {
-    $SQL = "SELECT *,inet_ntoa(que_ip_adr) as ip FROM block_queue WHERE que_processed = 0 LIMIT 10;";
-    if ( !$result = $db_->query( $SQL ) ) {
-        die( 'There was an error running the query [' . $db_->error . ']' );
-    } //!$result = $db_->query( $SQL )
-    while ( $row = $result->fetch_assoc() ) {
-        // if ( strpos( $row[ 'que_ip_adr' ], $cfg[ 'whitelist' ] ) !== true ) {
-        if (!   array_search_partial($cfg[ 'whitelist' ],$row[ 'ip' ])) {
-            /* Does not match local address... */
+    $SQL = "SELECT *,inet_ntoa(que_ip_adr) as ip FROM block_queue WHERE que_processed = 0 ORDER BY que_id LIMIT 10;";
+    if ( !$result = $db_->query( $SQL ) )
+        fail( 'There was an error running the query [' . $db_->error . ']' );
+    $rows = $result->fetch_all( MYSQLI_ASSOC );
+    $result->free();
+    foreach ( $rows as $row ) {
+        $processed = 1;
+        if ( !ip_in_whitelist( $whitelist, $row[ 'ip' ] ) ) {
+            /* Si el router no responde el bloqueo queda pendiente y se reintenta */
+            if ( !$API->connected && !router_connect( $API, $router ) ) {
+                log_msg( 'Unable to connect to RouterOS: ' . $API->error_str );
+                sleep( 10 );
+                break;
+            }
+            $comment = "From suricata, " . $row[ 'que_sig_name' ] . " => " . $row[ 'que_sig_gid' ] . ":" . $row[ 'que_sig_sid' ] . " => event timestamp: " . $row[ 'que_event_timestamp' ];
             try {
-                $API->connect( $router['ip'], $router['user'], $router['pass'] );
+                $ret = block_ip( $API, $row[ 'ip' ], $row[ 'que_timeout' ], $comment );
             }
             catch ( Exception $e ) {
-                die( 'Unable to connect to RouterOS. Error:' . $e );
+                log_msg( 'RouterOS: ' . $e->getMessage() );
+                $API->disconnect();
+                break;
             }
-            /* Now add the address into the Blocked address-list group */
-            $comment_tmp="From suricata, " . $row[ 'que_sig_name' ] . " => " . $row[ 'que_sig_gid' ] . ":" . $row[ 'que_sig_sid' ] . " => event timestamp: " . $row[ 'que_event_timestamp' ] ;
-            $API->comm( "/ip/firewall/address-list/add", array(
-                 "list" => "Blocked",
-                "address" => $row[ 'ip' ],
-                "timeout" => $row[ 'que_timeout' ],
-                "comment" => $comment_tmp
-            ) );
-            $API->disconnect();
-            //si esta activo el api de telegram, avisar
-            if ($active_api_telegram) {
-                $comment_tmp.=" => IP: ".$row['ip'] . " => Timeout: ".$row[ 'que_timeout' ];
-                send_to_telegram($comment_tmp);
+            if ( $ret !== true ) {
+                log_msg( "RouterOS refused to block $row[ip]: $ret" );
+                $processed = 2;
             }
-            //si esta activo el mail envio por correo el alerta
-            if ($active_mail_report) {
-                    /* Send email indicating bad block attempt*/
-                    $to      = 'noreply@gmail.com';
-                    $subject = 'Suricata on snort-host: attempted block on local address';
-                    $message = 'A record in the block_queue indicated a block on a local IP Address (' . $row[ 'ip' ] . ")\r\n";
-                    $message = $message . "\r\n";
-                    $message = $message . "The signature ID is " . $row[ 'que_sig_id' ] . " named: " . $row[ 'que_sig_name' ] . "\r\n";
-                    $message = $message . "    with a que_id of " . $row[ 'que_id' ] . "\r\n\r\n";
-                    $message = $message . "Check the src_or_dst field in events_to_block for the signature to make sure it is correct (src/dst).\r\n\r\n";
-                    $message = $message . "The record was not processed but marked as completed.\r\n";
-                    $headers = 'From: noreply@gmail.com' . "\r\n" . 'Reply-To: noreply@gmail.com' . "\r\n" . 'X-Mailer: PHP/' . phpversion();
-                    // mail($to, $subject, $message, $headers);                
-            }
-        }  
-        else {
-          // echo "Exception";
         }
-        $SQL2 = "UPDATE block_queue set que_processed = 1 WHERE que_id = " . $row[ 'que_id' ] . ";";
-        if ( !$result2 = $db_->query( $SQL2 ) ) {
-            die( 'There was an error running the query [' . $db_->error . ']' );
-        } //!$result2 = $db_->query( $SQL2 )
-        mysqli_free_result( $result2 );
-    } //eof while
-    mysqli_free_result( $result );
+        else {
+            log_msg( "Whitelisted, not blocked: $row[ip] ($row[que_sig_name])" );
+            $comment = null;
+        }
+        // Se marca antes de notificar: un fallo del aviso no debe repetir el bloqueo
+        if ( !$db_->query( "UPDATE block_queue set que_processed = $processed WHERE que_id = " . (int) $row[ 'que_id' ] ) )
+            fail( 'There was an error running the query [' . $db_->error . ']' );
+        if ( $processed == 1 && $comment !== null ) {
+            $text = $comment . " => IP: " . $row[ 'ip' ] . " => Timeout: " . $row[ 'que_timeout' ];
+            if ( $active_api_telegram )
+                send_to_telegram( $text );
+            if ( !empty( $active_mail_report ) && !empty( $mail_to ) ) {
+                $headers = empty( $mail_from ) ? '' : 'From: ' . $mail_from;
+                if ( !mail( $mail_to, 'Suricata IPS: blocked ' . $row[ 'ip' ], $text, $headers ) )
+                    log_msg( 'Mail notification failed' );
+            }
+        }
+    } //$rows as $row
+    $API->disconnect();
     sleep( 2 );
     /* Sleep 2 seconds then do again */
-    mysqli_ping( $db_ );
+    clearstatcache();
 } //file_exists( $PID_app_file )
 echo "Shutdown services cron\n";
-unlink( $PID_app_file );
 $db_->close();
 
 ?>

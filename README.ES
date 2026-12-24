@@ -66,21 +66,35 @@ cd ips-mikrotik-suricata
 
 * Configurar archivo config.php  con los datos de la MySQL DB y MikroTik RouterOS API Access
 
-Luego instalar schema DB Mysql
+* Instalar (o actualizar) el schema de la DB. Se puede volver a ejecutar sobre una instalacion existente
 
 mysql -u username -p snorby < schema.sql
 
-* Para chequear la configuración o Conexión con API ejecutar:
+* En el router: habilitar api-ssl con un certificado y crear un usuario de API limitado a la IP del servidor. Poner la huella SHA-256 del certificado en config.php ($router['ssl_fingerprint']):
+
+openssl s_client -connect IP_ROUTER:8729 </dev/null | openssl x509 -noout -fingerprint -sha256
+
+* Crear el usuario del servicio y proteger las claves
+
+useradd --system --shell /usr/sbin/nologin ips-mikrotik
+
+chown root:ips-mikrotik config.php && chmod 640 config.php
+
+* Chequear la configuracion, la DB y el acceso a la API:
 
 php -f mikrotik-ips-install.php
 
-* Para ejecutar, setear  los permisos y ejecutar
+* Ejecutar con systemd
 
-chmod 777 /opt/ips-mikrotik-suricata/ips_start.sh 
+cp systemd/*.service /etc/systemd/system/
 
-* Modificar ip_start.sh con los  datos correctos (path)  y ejecutarlo para iniciar el trabajo
+systemctl daemon-reload
 
-/opt/ips-mikrotik-suricata/./ips_start.sh 
+systemctl enable --now ips-mikrotik-cron ips-mikrotik-clean
+
+Logs: journalctl -u ips-mikrotik-cron -f
+
+Sin systemd: ./ips_start.sh
 
 
 ----

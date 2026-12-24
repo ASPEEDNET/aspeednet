@@ -64,21 +64,35 @@ cd ips-mikrotik-suricata
 
 * Edit the file config.php  with DB and API Logins
 
-* Create the DB schema 
+* Load (or upgrade) the DB schema. It can be run again on an existing installation
 
 mysql -u username -p snorby < schema.sql
 
-* To check the DB Connection and API Login:
+* On the router: enable api-ssl with a certificate and create an API user limited to the server IP. Put the SHA-256 fingerprint of the certificate in config.php ($router['ssl_fingerprint']):
+
+openssl s_client -connect ROUTER_IP:8729 </dev/null | openssl x509 -noout -fingerprint -sha256
+
+* Create the user of the service and protect the passwords
+
+useradd --system --shell /usr/sbin/nologin ips-mikrotik
+
+chown root:ips-mikrotik config.php && chmod 640 config.php
+
+* Check the config, DB and API Login:
 
 php -f mikrotik-ips-install.php
 
-* To run, just set the permision 
+* Run it with systemd
 
-chmod 777 /opt/ips-mikrotik-suricata/ips_start.sh 
+cp systemd/*.service /etc/systemd/system/
 
-* Edit the file ip_start.sh with the correct path and run it
+systemctl daemon-reload
 
-/opt/ips-mikrotik-suricata/./ips_start.sh 
+systemctl enable --now ips-mikrotik-cron ips-mikrotik-clean
+
+Logs: journalctl -u ips-mikrotik-cron -f
+
+Without systemd: ./ips_start.sh
 
 
 ----
