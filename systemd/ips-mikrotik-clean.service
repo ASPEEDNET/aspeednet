@@ -1,0 +1,17 @@
+[Unit]
+Description=IPS MikroTik Suricata (clean)
+After=network-online.target mysql.service mariadb.service
+Wants=network-online.target
+
+[Service]
+User=ips-mikrotik
+ExecStart=/usr/bin/php -f /opt/ips-mikrotik-suricata/mikrotik-ips-clean.php
+Restart=always
+RestartSec=5
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

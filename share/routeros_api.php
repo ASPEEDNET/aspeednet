@@ -25,6 +25,7 @@ class RouterosAPI
     var $attempts  = 2;     //  Connection attempt count
     var $delay     = 2;     //  Delay between connection attempts in seconds
     var $socket;            //  Variable for storing socket resource
+    var $ssl_options = array(); //  PHP "ssl" stream context options (cafile, peer_fingerprint...)
     var $error_no;          //  Variable for storing connection error number, if any
     var $error_str;         //  Variable for storing connection error text, if any
 
@@ -95,29 +96,24 @@ class RouterosAPI
     {
         for ($ATTEMPT = 1; $ATTEMPT <= $this->attempts; $ATTEMPT++) {
             $this->connected = false;
-            $PROTOCOL = ($this->ssl ? 'ssl://' : '' );
+            $PROTOCOL = ($this->ssl ? 'ssl://' : 'tcp://' );
             $this->debug('Connection attempt #' . $ATTEMPT . ' to ' . $PROTOCOL . $ip . ':' . $this->port . '...');
-            $this->socket = @fsockopen($PROTOCOL . $ip, $this->port, $this->error_no, $this->error_str, $this->timeout);
+            $context = stream_context_create(array('ssl' => $this->ssl_options));
+            $this->socket = @stream_socket_client($PROTOCOL . $ip . ':' . $this->port, $this->error_no, $this->error_str, $this->timeout, STREAM_CLIENT_CONNECT, $context);
             if ($this->socket) {
-                socket_set_timeout($this->socket, $this->timeout);
-                $this->write('/login');
-                $RESPONSE = $this->read(false);
-                if (isset($RESPONSE[0]) && $RESPONSE[0] == '!done') {
-                    $MATCHES = array();
-                    if (preg_match_all('/[^=]+/i', $RESPONSE[1], $MATCHES)) {
-                        if ($MATCHES[0][0] == 'ret' && strlen($MATCHES[0][1]) == 32) {
-                            $this->write('/login', false);
-                            $this->write('=name=' . $login, false);
-                            $this->write('=response=00' . md5(chr(0) . $password . pack('H*', $MATCHES[0][1])));
-                            $RESPONSE = $this->read(false);
-                            if ($RESPONSE[0] == '!done') {
-                                $this->connected = true;
-                                break;
-                            }
-                        }
+                stream_set_timeout($this->socket, $this->timeout);
+                try {
+                    if ($this->login($login, $password)) {
+                        $this->connected = true;
+                        break;
                     }
+                    $this->error_str = 'login refused';
+                } catch (Exception $e) {
+                    $this->error_str = $e->getMessage();
                 }
                 fclose($this->socket);
+            } elseif (!$this->error_str) {
+                $this->error_str = 'connection failed' . ($this->ssl ? ' (check the TLS certificate)' : '');
             }
             sleep($this->delay);
         }
@@ -128,6 +124,35 @@ class RouterosAPI
             $this->debug('Error...');
         }
         return $this->connected;
+    }
+
+
+    /**
+     * Send the credentials. RouterOS 6.43+ takes them in the first /login;
+     * older versions answer with a challenge (=ret=) for the MD5 login.
+     *
+     * @param string      $login      The RouterOS username
+     * @param string      $password   The RouterOS password
+     *
+     * @return boolean                If the login was accepted
+     */
+    private function login($login, $password)
+    {
+        $this->write('/login', false);
+        $this->write('=name=' . $login, false);
+        $this->write('=password=' . $password);
+        $RESPONSE = $this->read(false);
+        if (!isset($RESPONSE[0]) || $RESPONSE[0] != '!done') {
+            return false;
+        }
+        if (!isset($RESPONSE[1]) || !preg_match('/^=ret=([0-9a-f]{32})$/i', $RESPONSE[1], $MATCHES)) {
+            return true;
+        }
+        $this->write('/login', false);
+        $this->write('=name=' . $login, false);
+        $this->write('=response=00' . md5(chr(0) . $password . pack('H*', $MATCHES[1])));
+        $RESPONSE = $this->read(false);
+        return isset($RESPONSE[0]) && $RESPONSE[0] == '!done';
     }
 
 
@@ -259,77 +284,83 @@ class RouterosAPI
 
 
     /**
-     * Read data from Router OS
+     * Read exactly $length bytes
+     *
+     * @param integer     $length     Number of bytes
+     *
+     * @return string                 Data read
+     * @throws Exception              If the router closes the connection or stops answering
+     */
+    private function readBytes($length)
+    {
+        $data = '';
+        while (strlen($data) < $length) {
+            $chunk = fread($this->socket, $length - strlen($data));
+            if ($chunk === false || $chunk === '') {
+                throw new Exception('connection to RouterOS lost');
+            }
+            $data .= $chunk;
+        }
+        return $data;
+    }
+
+
+    /**
+     * Read one API word (empty string = end of sentence)
+     *
+     * @return string
+     */
+    private function readWord()
+    {
+        // The high bits of the first byte tell how many more bytes the length takes
+        $BYTE = ord($this->readBytes(1));
+        if ($BYTE < 0x80) {
+            $LENGTH = $BYTE;
+            $extra  = 0;
+        } elseif ($BYTE < 0xC0) {
+            $LENGTH = $BYTE & 0x3F;
+            $extra  = 1;
+        } elseif ($BYTE < 0xE0) {
+            $LENGTH = $BYTE & 0x1F;
+            $extra  = 2;
+        } elseif ($BYTE < 0xF0) {
+            $LENGTH = $BYTE & 0x0F;
+            $extra  = 3;
+        } else {
+            $LENGTH = 0;
+            $extra  = 4;
+        }
+        while ($extra-- > 0) {
+            $LENGTH = ($LENGTH << 8) + ord($this->readBytes(1));
+        }
+        return $LENGTH > 0 ? $this->readBytes($LENGTH) : '';
+    }
+
+
+    /**
+     * Read data from Router OS, up to the end of the !done (or !fatal) sentence
      *
      * @param boolean     $parse      Parse the data? default: true
      *
      * @return array                  Array with parsed or unparsed data
+     * @throws Exception              If the connection is lost
      */
     public function read($parse = true)
     {
         $RESPONSE     = array();
         $receiveddone = false;
         while (true) {
-            // Read the first byte of input which gives us some or all of the length
-            // of the remaining reply.
-            $BYTE   = ord(fread($this->socket, 1));
-            $LENGTH = 0;
-            // If the first bit is set then we need to remove the first four bits, shift left 8
-            // and then read another byte in.
-            // We repeat this for the second and third bits.
-            // If the fourth bit is set, we need to remove anything left in the first byte
-            // and then read in yet another byte.
-            if ($BYTE & 128) {
-                if (($BYTE & 192) == 128) {
-                    $LENGTH = (($BYTE & 63) << 8) + ord(fread($this->socket, 1));
-                } else {
-                    if (($BYTE & 224) == 192) {
-                        $LENGTH = (($BYTE & 31) << 8) + ord(fread($this->socket, 1));
-                        $LENGTH = ($LENGTH << 8) + ord(fread($this->socket, 1));
-                    } else {
-                        if (($BYTE & 240) == 224) {
-                            $LENGTH = (($BYTE & 15) << 8) + ord(fread($this->socket, 1));
-                            $LENGTH = ($LENGTH << 8) + ord(fread($this->socket, 1));
-                            $LENGTH = ($LENGTH << 8) + ord(fread($this->socket, 1));
-                        } else {
-                            $LENGTH = ord(fread($this->socket, 1));
-                            $LENGTH = ($LENGTH << 8) + ord(fread($this->socket, 1));
-                            $LENGTH = ($LENGTH << 8) + ord(fread($this->socket, 1));
-                            $LENGTH = ($LENGTH << 8) + ord(fread($this->socket, 1));
-                        }
-                    }
+            $word = $this->readWord();
+            if ($word === '') {
+                if ($receiveddone) {
+                    break;
                 }
-            } else {
-                $LENGTH = $BYTE;
+                continue;
             }
-
-            $_ = "";
-
-            // If we have got more characters to read, read them in.
-            if ($LENGTH > 0) {
-                $_      = "";
-                $retlen = 0;
-                while ($retlen < $LENGTH) {
-                    $toread = $LENGTH - $retlen;
-                    $_ .= fread($this->socket, $toread);
-                    $retlen = strlen($_);
-                }
-                $RESPONSE[] = $_;
-                $this->debug('>>> [' . $retlen . '/' . $LENGTH . '] bytes read.');
-            }
-
-            // If we get a !done, make a note of it.
-            if ($_ == "!done") {
+            $RESPONSE[] = $word;
+            $this->debug('>>> [' . strlen($word) . '] ' . $word);
+            if ($word == '!done' || $word == '!fatal') {
                 $receiveddone = true;
-            }
-
-            $STATUS = socket_get_status($this->socket);
-            if ($LENGTH > 0) {
-                $this->debug('>>> [' . $LENGTH . ', ' . $STATUS['unread_bytes'] . ']' . $_);
-            }
-
-            if ((!$this->connected && !$STATUS['unread_bytes']) || ($this->connected && !$STATUS['unread_bytes'] && $receiveddone)) {
-                break;
             }
         }
 
